@@ -17,6 +17,8 @@ limitations under the License.
 package log
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"cloud.google.com/go/logging"
@@ -316,5 +318,61 @@ func TestCreateWindowsLogBasePath(t *testing.T) {
 				t.Errorf("CreateWindowsLogBasePath() = %s, want %s", got, test.want)
 			}
 		})
+	}
+}
+
+func TestSetupLoggingForOTE_RejectsSymlinkAndSetsMode0640(t *testing.T) {
+	t.Cleanup(SetupLoggingForTest)
+	tmpDir := t.TempDir()
+
+	regularLog := filepath.Join(tmpDir, "regular.log")
+	SetupLoggingForOTE("test-agent", "status", Parameters{
+		OSType:      "linux",
+		Level:       zapcore.InfoLevel,
+		LogFileName: regularLog,
+	})
+	fi, err := os.Stat(regularLog)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed: %v", regularLog, err)
+	}
+	if got := fi.Mode().Perm(); got != 0640 {
+		t.Errorf("regular OTE log permissions = %04o, want 0640", got)
+	}
+
+	targetFile := filepath.Join(tmpDir, "target")
+	if err := os.WriteFile(targetFile, []byte("original"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", targetFile, err)
+	}
+	symlinkLog := filepath.Join(tmpDir, "status.log")
+	if err := os.Symlink(targetFile, symlinkLog); err != nil {
+		t.Fatalf("os.Symlink(%q, %q) failed: %v", targetFile, symlinkLog, err)
+	}
+
+	// Ensure rejecting a symlink does not cause lumberjack to fall back to
+	// os.TempDir()/<processname>-lumberjack.log.
+	lumberjackFallback := filepath.Join(os.TempDir(), filepath.Base(os.Args[0])+"-lumberjack.log")
+	_ = os.Remove(lumberjackFallback)
+
+	gotParams := SetupLoggingForOTE("test-agent", "status", Parameters{
+		OSType:      "linux",
+		Level:       zapcore.InfoLevel,
+		LogFileName: symlinkLog,
+	})
+	if gotParams.LogFileName != "" {
+		t.Errorf("SetupLoggingForOTE() LogFileName for symlink = %q, want empty", gotParams.LogFileName)
+	}
+	Logger.Info("symlink rejection fallback test")
+	if _, err := os.Stat(lumberjackFallback); !os.IsNotExist(err) {
+		t.Errorf("lumberjack fallback log %q was created on empty LogFileName, want console fallback", lumberjackFallback)
+	}
+	if err := chmodLogFileNoFollow(symlinkLog, 0640); err == nil {
+		t.Errorf("chmodLogFileNoFollow(%q) succeeded, want error for symlink", symlinkLog)
+	}
+	targetInfo, err := os.Stat(targetFile)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed: %v", targetFile, err)
+	}
+	if got := targetInfo.Mode().Perm(); got != 0600 {
+		t.Errorf("symlink target permissions changed to %04o, want 0600", got)
 	}
 }

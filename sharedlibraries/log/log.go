@@ -167,17 +167,25 @@ func SetupLogging(params Parameters) {
 	config.EncodeTime = zapcore.ISO8601TimeEncoder
 	config.TimeKey = "timestamp"
 	logEncoder := zapcore.NewJSONEncoder(config)
-	fileOrPrintLogger := &lumberjack.Logger{
-		Filename:   params.LogFileName,
-		MaxSize:    25, // megabytes
-		MaxBackups: 3,
-	}
-	_, err := fileOrPrintLogger.Write(make([]byte, 0))
-	fileOrPrintLogWriter := zapcore.AddSync(fileOrPrintLogger)
-	if err != nil {
-		// Could not write to the log file, write to console instead
+	var fileOrPrintLogWriter zapcore.WriteSyncer
+	if params.LogFileName == "" {
+		// No log file configured; write to console instead of letting lumberjack
+		// fall back to os.TempDir()/<processname>-lumberjack.log.
 		logEncoder = zapcore.NewConsoleEncoder(config)
 		fileOrPrintLogWriter = zapcore.AddSync(os.Stdout)
+	} else {
+		fileOrPrintLogger := &lumberjack.Logger{
+			Filename:   params.LogFileName,
+			MaxSize:    25, // megabytes
+			MaxBackups: 3,
+		}
+		_, err := fileOrPrintLogger.Write(make([]byte, 0))
+		fileOrPrintLogWriter = zapcore.AddSync(fileOrPrintLogger)
+		if err != nil {
+			// Could not write to the log file, write to console instead
+			logEncoder = zapcore.NewConsoleEncoder(config)
+			fileOrPrintLogWriter = zapcore.AddSync(os.Stdout)
+		}
 	}
 
 	var core zapcore.Core
@@ -244,10 +252,18 @@ func SetupLoggingForOTE(agentName, command string, params Parameters) Parameters
 	if params.LogFileName == "" {
 		params.LogFileName = OTEFilePath(agentName, command, params.OSType, params.LogFilePath)
 	}
-	fmt.Println("Saving logs to:", params.LogFileName)
+	if params.OSType != "windows" && isSymlinkPath(params.LogFileName) {
+		fmt.Fprintf(os.Stderr, "Refusing to write log file to symlink path: %s\n", params.LogFileName)
+		params.LogFileName = ""
+	}
+	if params.LogFileName != "" {
+		fmt.Println("Saving logs to:", params.LogFileName)
+	}
 
 	SetupLogging(params)
-	os.Chmod(params.LogFileName, 0660)
+	if params.OSType != "windows" && params.LogFileName != "" {
+		_ = chmodLogFileNoFollow(params.LogFileName, 0640)
+	}
 	return params
 }
 
