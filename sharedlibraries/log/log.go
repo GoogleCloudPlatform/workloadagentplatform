@@ -68,14 +68,20 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
+type safeLogWriter interface {
+	zapcore.WriteSyncer
+	io.Closer
+}
+
 var (
 	// Logger used for logging structured messages
-	Logger           *zap.SugaredLogger
-	level            string
-	logfile          string
+	Logger             *zap.SugaredLogger
+	level              string
+	logfile            string
 	additionalLogFiles []string
-	cloudCore        *CloudCore
-	constructionLock sync.Mutex
+	cloudCore          *CloudCore
+	oteLogWriter       safeLogWriter
+	constructionLock   sync.Mutex
 
 	// loggerMap maps services identified by their serviceNames to respective SugaredLoggers.
 	loggerMap map[string]*zap.SugaredLogger
@@ -160,6 +166,10 @@ func DefaultOTEPath(agentName string, osType string, logFilePath string) string 
 
 // SetupLogging uses the agent configuration to set up the file Logger.
 func SetupLogging(params Parameters) {
+	setupLogging(params, nil)
+}
+
+func setupLogging(params Parameters, preopenedWriter safeLogWriter) {
 	level = params.Level.String()
 	logfile = params.LogFileName
 	additionalLogFiles = nil
@@ -167,17 +177,27 @@ func SetupLogging(params Parameters) {
 	config.EncodeTime = zapcore.ISO8601TimeEncoder
 	config.TimeKey = "timestamp"
 	logEncoder := zapcore.NewJSONEncoder(config)
-	fileOrPrintLogger := &lumberjack.Logger{
-		Filename:   params.LogFileName,
-		MaxSize:    25, // megabytes
-		MaxBackups: 3,
-	}
-	_, err := fileOrPrintLogger.Write(make([]byte, 0))
-	fileOrPrintLogWriter := zapcore.AddSync(fileOrPrintLogger)
-	if err != nil {
-		// Could not write to the log file, write to console instead
+	var fileOrPrintLogWriter zapcore.WriteSyncer
+	if preopenedWriter != nil {
+		fileOrPrintLogWriter = preopenedWriter
+	} else if params.LogFileName == "" {
+		// No log file configured; write to console instead of letting lumberjack
+		// fall back to os.TempDir()/<processname>-lumberjack.log.
 		logEncoder = zapcore.NewConsoleEncoder(config)
 		fileOrPrintLogWriter = zapcore.AddSync(os.Stdout)
+	} else {
+		fileOrPrintLogger := &lumberjack.Logger{
+			Filename:   params.LogFileName,
+			MaxSize:    25, // megabytes
+			MaxBackups: 3,
+		}
+		_, err := fileOrPrintLogger.Write(make([]byte, 0))
+		fileOrPrintLogWriter = zapcore.AddSync(fileOrPrintLogger)
+		if err != nil {
+			// Could not write to the log file, write to console instead
+			logEncoder = zapcore.NewConsoleEncoder(config)
+			fileOrPrintLogWriter = zapcore.AddSync(os.Stdout)
+		}
 	}
 
 	var core zapcore.Core
@@ -204,8 +224,17 @@ func SetupLogging(params Parameters) {
 	}
 	coreLogger := zap.New(core, zap.AddCaller()).With(zap.Int("pid", os.Getpid()))
 	defer coreLogger.Sync()
-	// we use the sugared logger to allow for simpler field and message additions to logs
+
+	// Swap Logger and cached contextual loggers before closing the previous writer.
+	constructionLock.Lock()
+	oldWriter := oteLogWriter
+	oteLogWriter = preopenedWriter
 	Logger = coreLogger.Sugar()
+	loggerMap = make(map[string]*zap.SugaredLogger)
+	constructionLock.Unlock()
+	if oldWriter != nil {
+		_ = oldWriter.Close()
+	}
 }
 
 // StringLevelToZapcore returns the equivalent of the string log level. It defaults to info level
@@ -228,14 +257,41 @@ func StringLevelToZapcore(level string) zapcore.Level {
 
 // SetupLoggingForTest creates the Logger to log to the console during unit tests.
 func SetupLoggingForTest() {
-	constructionLock.Lock()
-	defer constructionLock.Unlock()
 	logger, _ := zap.NewDevelopment()
 	level = zapcore.DebugLevel.String()
 	logfile = ""
 	additionalLogFiles = nil
 	defer logger.Sync() // flushes buffer, if any
+
+	constructionLock.Lock()
+	oldWriter := oteLogWriter
+	oteLogWriter = nil
 	Logger = logger.Sugar()
+	loggerMap = make(map[string]*zap.SugaredLogger)
+	constructionLock.Unlock()
+	if oldWriter != nil {
+		_ = oldWriter.Close()
+	}
+}
+
+// SetupLoggingNoFollow sets up logging using a pre-opened rotating regular file
+// writer on Unix (refusing symlinks and non-regular files, enforcing mode 0640
+// on the open descriptor, and rotating via openat/renameat), falling back to
+// console logging on any error. Unlike SetupLoggingForOTE, it does not write
+// status messages to stdout.
+func SetupLoggingNoFollow(params Parameters) Parameters {
+	var preopenedWriter safeLogWriter
+	if params.OSType != "windows" && params.LogFileName != "" {
+		w, err := openLogWriterNoFollow(params.LogFileName, 0640)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Refusing to write log file %q: %v\n", params.LogFileName, err)
+			params.LogFileName = ""
+		} else {
+			preopenedWriter = w
+		}
+	}
+	setupLogging(params, preopenedWriter)
+	return params
 }
 
 // SetupLoggingForOTE creates logging config for the agent's one time execution.
@@ -244,10 +300,10 @@ func SetupLoggingForOTE(agentName, command string, params Parameters) Parameters
 	if params.LogFileName == "" {
 		params.LogFileName = OTEFilePath(agentName, command, params.OSType, params.LogFilePath)
 	}
-	fmt.Println("Saving logs to:", params.LogFileName)
-
-	SetupLogging(params)
-	os.Chmod(params.LogFileName, 0660)
+	params = SetupLoggingNoFollow(params)
+	if params.LogFileName != "" {
+		fmt.Println("Saving logs to:", params.LogFileName)
+	}
 	return params
 }
 
@@ -256,8 +312,6 @@ SetupLoggingToDiscard provides the configuration of the Logger to discard all lo
 Discarding logs is only used when the agent is run remotely during workload manager metrics remote collection.
 */
 func SetupLoggingToDiscard() {
-	constructionLock.Lock()
-	defer constructionLock.Unlock()
 	level = ""
 	logfile = ""
 	additionalLogFiles = nil
@@ -270,7 +324,16 @@ func SetupLoggingToDiscard() {
 	)
 	coreLogger := zap.New(core, zap.AddCaller())
 	defer coreLogger.Sync()
+
+	constructionLock.Lock()
+	oldWriter := oteLogWriter
+	oteLogWriter = nil
 	Logger = coreLogger.Sugar()
+	loggerMap = make(map[string]*zap.SugaredLogger)
+	constructionLock.Unlock()
+	if oldWriter != nil {
+		_ = oldWriter.Close()
+	}
 	log.SetFlags(0)
 }
 
