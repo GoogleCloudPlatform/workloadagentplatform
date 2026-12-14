@@ -23,7 +23,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"runtime"
+	"strings"
 
 	"github.com/pkg/errors"
 	"google.golang.org/api/googleapi"
@@ -31,6 +33,7 @@ import (
 	"google.golang.org/api/option"
 	htransport "google.golang.org/api/transport/http"
 	"google.golang.org/protobuf/encoding/protojson"
+	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/gce/metadataserver"
 	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/log"
 
 	dwpb "github.com/GoogleCloudPlatform/workloadagentplatform/sharedprotos/datawarehouse"
@@ -47,8 +50,82 @@ type WLM struct {
 	Service *DataWarehouseService
 }
 
+// redactEndpoint returns a log-safe representation of u with userinfo, query
+// parameters, and fragments removed.
+func redactEndpoint(u *url.URL) string {
+	redacted := *u
+	redacted.User = nil
+	redacted.RawQuery = ""
+	redacted.ForceQuery = false
+	redacted.Fragment = ""
+	redacted.RawFragment = ""
+	return redacted.String()
+}
+
+// validateEndpoint verifies that an API endpoint URL uses HTTPS, has no
+// userinfo, query, fragment, or non-443 port, and targets a subdomain of the
+// active universe domain (e.g., *.googleapis.com in GDU).
+func validateEndpoint(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("invalid endpoint URL")
+	}
+	if u.Opaque != "" {
+		return fmt.Errorf("endpoint must not be opaque")
+	}
+	safeEndpoint := redactEndpoint(u)
+	if u.Scheme != "https" {
+		return fmt.Errorf("endpoint %q must use https scheme", safeEndpoint)
+	}
+	if u.User != nil {
+		return fmt.Errorf("endpoint %q must not contain userinfo", safeEndpoint)
+	}
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("endpoint %q must not contain query parameters or fragments", safeEndpoint)
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("endpoint %q uses unsupported port %q", safeEndpoint, port)
+	}
+	host := strings.ToLower(u.Hostname())
+	if !isValidHostname(host) {
+		return fmt.Errorf("endpoint %q has invalid hostname %q", safeEndpoint, host)
+	}
+	lowerHostPort := strings.ToLower(u.Host)
+	if lowerHostPort != host && lowerHostPort != host+":443" {
+		return fmt.Errorf("endpoint %q has malformed host authority %q", safeEndpoint, u.Host)
+	}
+	domain := strings.ToLower(strings.TrimSuffix(metadataserver.UniverseDomain(), "."))
+	if !isValidHostname(domain) || !strings.HasSuffix(host, "."+domain) {
+		return fmt.Errorf("endpoint host %q is not a subdomain of universe domain %q", host, domain)
+	}
+	return nil
+}
+
+func isValidHostname(host string) bool {
+	if host == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // NewWLMClient creates a new WLM service wrapper.
 func NewWLMClient(ctx context.Context, basePath string) (*WLM, error) {
+	if basePath != "" {
+		if err := validateEndpoint(basePath); err != nil {
+			return nil, errors.Wrap(err, "invalid WLM endpoint")
+		}
+	}
 	s, err := NewService(ctx, option.WithEndpoint(basePath))
 	if err != nil {
 		return nil, errors.Wrap(err, "error creating WLM client")
@@ -102,7 +179,9 @@ func NewService(ctx context.Context, opts ...option.ClientOption) (*DataWarehous
 	}
 	if client == nil {
 		return nil, fmt.Errorf("client is nil")
-
+	}
+	if err := validateEndpoint(endpoint); err != nil {
+		return nil, err
 	}
 	log.CtxLogger(ctx).Debug("Creating service")
 	s := &DataWarehouseService{c: client, BasePath: endpoint}
