@@ -36,6 +36,7 @@ type ParallelReader struct {
 	workers         []*downloadWorker
 	currentWorkerID int
 	idleWorkersIDs  chan int
+	newRangeReader  func(ctx context.Context, worker *downloadWorker, offset, length int64) (io.Reader, error)
 }
 
 // downloadWorker will buffer and try downloading a single part.
@@ -160,8 +161,16 @@ func assignWorkersChunk(r *ParallelReader, startByte int64, id int) {
 func fillWorkerBuffer(r *ParallelReader, worker *downloadWorker, startByte int64) error {
 	// Assigns reader to worker with the given startByte and chunk length.
 	var err error
-	if worker.reader, err = worker.object.NewRangeReader(r.ctx, startByte, r.partSizeBytes); err != nil {
-		return fmt.Errorf("failed to create range reader: %v", err)
+	if r.newRangeReader != nil {
+		worker.reader, err = r.newRangeReader(r.ctx, worker, startByte, r.partSizeBytes)
+	} else {
+		worker.reader, err = worker.object.NewRangeReader(r.ctx, startByte, r.partSizeBytes)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to create range reader: %w", err)
+	}
+	if closer, ok := worker.reader.(io.Closer); ok {
+		defer closer.Close()
 	}
 
 	// Reads data into the worker's buffer until the whole length is read.
@@ -171,18 +180,20 @@ func fillWorkerBuffer(r *ParallelReader, worker *downloadWorker, startByte int64
 		case <-r.ctx.Done():
 			return fmt.Errorf("context cancellation called")
 		default:
-			var n int
-			if n, err = worker.reader.Read(worker.buffer[bytesRead:]); err != nil && err != io.EOF {
-				return fmt.Errorf("failed to read from range reader: %v", err)
+			n, err := worker.reader.Read(worker.buffer[bytesRead:])
+			if n > 0 {
+				bytesRead += int64(n)
 			}
-			if n == 0 || err == io.EOF {
+			if err != nil && err != io.EOF {
+				return fmt.Errorf("failed to read from range reader: %w", err)
+			}
+			if err == io.EOF || bytesRead >= int64(len(worker.buffer)) {
 				// When all bytes are read, the loop will exit.
 				worker.BytesRemain = bytesRead
 				worker.chunkSize = bytesRead
 				worker.bufferOffset = 0
 				return nil
 			}
-			bytesRead += int64(n)
 		}
 	}
 }

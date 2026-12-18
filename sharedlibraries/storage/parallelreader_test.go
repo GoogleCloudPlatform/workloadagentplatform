@@ -19,6 +19,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"math/rand"
 	"testing"
@@ -500,6 +501,324 @@ func TestReaderClose(t *testing.T) {
 			gotErr := test.r.Close()
 			if !cmp.Equal(gotErr, test.wantErr, cmpopts.EquateErrors()) {
 				t.Errorf("Close() = %v, want %v", gotErr, test.wantErr)
+			}
+		})
+	}
+}
+
+type scriptedRead struct {
+	data []byte
+	err  error
+}
+
+type scriptedReader struct {
+	reads  []scriptedRead
+	idx    int
+	closed bool
+}
+
+func (s *scriptedReader) Read(p []byte) (int, error) {
+	if s.idx >= len(s.reads) {
+		return 0, io.EOF
+	}
+	cur := s.reads[s.idx]
+	s.idx++
+	n := copy(p, cur.data)
+	return n, cur.err
+}
+
+func (s *scriptedReader) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestFillWorkerBuffer_EOFAndPartialReads(t *testing.T) {
+	tests := []struct {
+		name     string
+		partSize int64
+		reads    []scriptedRead
+		wantData []byte
+	}{
+		{
+			name:     "single_read_with_eof",
+			partSize: 10,
+			reads: []scriptedRead{
+				{data: []byte("test"), err: io.EOF},
+			},
+			wantData: []byte("test"),
+		},
+		{
+			name:     "multi_read_ending_with_eof",
+			partSize: 10,
+			reads: []scriptedRead{
+				{data: []byte("chunk-"), err: nil},
+				{data: []byte("len."), err: io.EOF},
+			},
+			wantData: []byte("chunk-len."),
+		},
+		{
+			name:     "exact_buffer_fill_nil_err",
+			partSize: 10,
+			reads: []scriptedRead{
+				{data: []byte("chunk-len."), err: nil},
+			},
+			wantData: []byte("chunk-len."),
+		},
+		{
+			name:     "zero_byte_nil_err_then_eof",
+			partSize: 10,
+			reads: []scriptedRead{
+				{data: nil, err: nil},
+				{data: []byte("test"), err: io.EOF},
+			},
+			wantData: []byte("test"),
+		},
+		{
+			name:     "empty_eof",
+			partSize: 10,
+			reads: []scriptedRead{
+				{data: nil, err: io.EOF},
+			},
+			wantData: []byte{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &scriptedReader{reads: tc.reads}
+			r := &ParallelReader{
+				ctx:           t.Context(),
+				partSizeBytes: tc.partSize,
+				newRangeReader: func(_ context.Context, _ *downloadWorker, _, _ int64) (io.Reader, error) {
+					return reader, nil
+				},
+			}
+			worker := &downloadWorker{
+				buffer: make([]byte, tc.partSize),
+			}
+
+			if err := fillWorkerBuffer(r, worker, 0); err != nil {
+				t.Fatalf("fillWorkerBuffer(%s) unexpected error: %v", tc.name, err)
+			}
+			wantLen := int64(len(tc.wantData))
+			if worker.chunkSize != wantLen {
+				t.Errorf("fillWorkerBuffer(%s) chunkSize = %d, want %d", tc.name, worker.chunkSize, wantLen)
+			}
+			if worker.BytesRemain != wantLen {
+				t.Errorf("fillWorkerBuffer(%s) BytesRemain = %d, want %d", tc.name, worker.BytesRemain, wantLen)
+			}
+			if worker.bufferOffset != 0 {
+				t.Errorf("fillWorkerBuffer(%s) bufferOffset = %d, want 0", tc.name, worker.bufferOffset)
+			}
+			gotData := worker.buffer[:worker.chunkSize]
+			if diff := cmp.Diff(tc.wantData, gotData); diff != "" {
+				t.Errorf("fillWorkerBuffer(%s) buffer mismatch (-want +got):\n%s", tc.name, diff)
+			}
+			if !reader.closed {
+				t.Errorf("fillWorkerBuffer(%s) reader.closed = false, want true", tc.name)
+			}
+		})
+	}
+}
+
+func TestFillWorkerBuffer_ReadError(t *testing.T) {
+	readErr := errors.New("range read failed")
+	tests := []struct {
+		name  string
+		reads []scriptedRead
+	}{
+		{
+			name: "zero_bytes_with_error",
+			reads: []scriptedRead{
+				{data: nil, err: readErr},
+			},
+		},
+		{
+			name: "partial_bytes_with_error",
+			reads: []scriptedRead{
+				{data: []byte("abc"), err: readErr},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &scriptedReader{reads: tc.reads}
+			r := &ParallelReader{
+				ctx:           t.Context(),
+				partSizeBytes: 10,
+				newRangeReader: func(_ context.Context, _ *downloadWorker, _, _ int64) (io.Reader, error) {
+					return reader, nil
+				},
+			}
+			worker := &downloadWorker{
+				buffer: make([]byte, 10),
+			}
+
+			err := fillWorkerBuffer(r, worker, 0)
+			if !errors.Is(err, readErr) {
+				t.Errorf("fillWorkerBuffer(%s) = %v, want wrapped %v", tc.name, err, readErr)
+			}
+			if !reader.closed {
+				t.Errorf("fillWorkerBuffer(%s) reader.closed = false, want true", tc.name)
+			}
+		})
+	}
+}
+
+func TestFillWorkerBuffer_CreateReaderError(t *testing.T) {
+	createErr := errors.New("create range reader failed")
+	r := &ParallelReader{
+		ctx:           t.Context(),
+		partSizeBytes: 10,
+		newRangeReader: func(_ context.Context, _ *downloadWorker, _, _ int64) (io.Reader, error) {
+			return nil, createErr
+		},
+	}
+	worker := &downloadWorker{
+		buffer: make([]byte, 10),
+	}
+
+	if err := fillWorkerBuffer(r, worker, 0); !errors.Is(err, createErr) {
+		t.Errorf("fillWorkerBuffer() = %v, want wrapped %v", err, createErr)
+	}
+}
+
+type zeroReader struct {
+	closed bool
+}
+
+func (z *zeroReader) Read(_ []byte) (int, error) {
+	return 0, nil
+}
+
+func (z *zeroReader) Close() error {
+	z.closed = true
+	return nil
+}
+
+func TestFillWorkerBuffer_ContextCanceledClosesReader(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	reader := &zeroReader{}
+	r := &ParallelReader{
+		ctx:           ctx,
+		partSizeBytes: 10,
+		newRangeReader: func(_ context.Context, _ *downloadWorker, _, _ int64) (io.Reader, error) {
+			return reader, nil
+		},
+	}
+	worker := &downloadWorker{
+		buffer: make([]byte, 10),
+	}
+
+	if err := fillWorkerBuffer(r, worker, 0); err == nil {
+		t.Errorf("fillWorkerBuffer(canceled) = nil, want non-nil error")
+	}
+	if !reader.closed {
+		t.Errorf("fillWorkerBuffer(canceled) reader.closed = false, want true")
+	}
+}
+
+func TestReadMultiple_EOFWithBytes(t *testing.T) {
+	tests := []struct {
+		name        string
+		content     []byte
+		partSize    int64
+		numWorkers  int
+		splitChunks bool
+	}{
+		{
+			name:       "single_worker_single_read_eof",
+			content:    testingContent1,
+			partSize:   10,
+			numWorkers: 1,
+		},
+		{
+			name:       "multi_worker_single_read_eof",
+			content:    testingLargeContent,
+			partSize:   10,
+			numWorkers: 4,
+		},
+		{
+			name:        "multi_worker_split_read_ending_eof",
+			content:     testingLargeContent,
+			partSize:    10,
+			numWorkers:  4,
+			splitChunks: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			r := &ParallelReader{
+				ctx:            ctx,
+				cancel:         cancel,
+				objectSize:     int64(len(tc.content)),
+				partSizeBytes:  tc.partSize,
+				workers:        make([]*downloadWorker, tc.numWorkers),
+				idleWorkersIDs: make(chan int, tc.numWorkers),
+				newRangeReader: func(_ context.Context, _ *downloadWorker, offset, length int64) (io.Reader, error) {
+					end := offset + length
+					if end > int64(len(tc.content)) {
+						end = int64(len(tc.content))
+					}
+					chunk := tc.content[offset:end]
+					if tc.splitChunks && len(chunk) > 1 {
+						mid := len(chunk) / 2
+						return &scriptedReader{
+							reads: []scriptedRead{
+								{data: chunk[:mid], err: nil},
+								{data: chunk[mid:], err: io.EOF},
+							},
+						}, nil
+					}
+					return &scriptedReader{
+						reads: []scriptedRead{
+							{data: chunk, err: io.EOF},
+						},
+					}, nil
+				},
+			}
+			for i := range r.workers {
+				r.workers[i] = &downloadWorker{
+					buffer: make([]byte, tc.partSize),
+				}
+			}
+
+			type readResult struct {
+				data []byte
+				err  error
+			}
+			done := make(chan readResult, 1)
+			go func() {
+				var got []byte
+				buf := make([]byte, defaultPBufferSize)
+				for {
+					n, err := r.Read(buf)
+					got = append(got, buf[:n]...)
+					if err != nil {
+						done <- readResult{data: got, err: err}
+						return
+					}
+				}
+			}()
+
+			select {
+			case res := <-done:
+				if !errors.Is(res.err, io.EOF) {
+					t.Errorf("ParallelReader.Read(%s) final err = %v, want io.EOF", tc.name, res.err)
+				}
+				if diff := cmp.Diff(tc.content, res.data); diff != "" {
+					t.Errorf("ParallelReader.Read(%s) data mismatch (-want +got):\n%s", tc.name, diff)
+				}
+			case <-time.After(3 * time.Second):
+				cancel()
+				t.Fatalf("ParallelReader.Read(%s) timed out waiting for completion", tc.name)
 			}
 		})
 	}
