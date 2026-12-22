@@ -186,6 +186,7 @@ type ReadWriter struct {
 	lastLog                   time.Time
 	lastTransferTime          time.Duration
 	totalTransferTime         time.Duration
+	newMultipartWriter        func(ctx context.Context) (*MultipartWriter, error)
 }
 
 // discardCloser provides no-ops for a io.WriteCloser interface.
@@ -264,15 +265,29 @@ func (rw *ReadWriter) Upload(ctx context.Context) (int64, error) {
 	if rw.EncryptionKey != "" || rw.KMSKey != "" {
 		log.CtxLogger(ctx).Infow("Encryption enabled for upload", "bucket", rw.BucketName, "object", rw.ObjectName)
 	}
+	uploadCompleted := false
 	if rw.DumpData {
 		log.CtxLogger(ctx).Warnw("dump_data set to true, discarding data during upload", "bucket", rw.BucketName, "object", rw.ObjectName)
 		writer = discardCloser{}
 	} else if rw.XMLMultipartUpload {
 		log.CtxLogger(ctx).Infow("XML Multipart API enabled for upload", "bucket", rw.BucketName, "object", rw.ObjectName, "workers", rw.XMLMultipartWorkers)
-		writer, err = rw.NewMultipartWriter(ctx, defaultNewClient, google.DefaultTokenSource, google.CredentialsFromJSON)
+		var mpWriter *MultipartWriter
+		if rw.newMultipartWriter != nil {
+			mpWriter, err = rw.newMultipartWriter(ctx)
+		} else {
+			mpWriter, err = rw.NewMultipartWriter(ctx, defaultNewClient, google.DefaultTokenSource, defaultJSONCredentialsGetter)
+		}
 		if err != nil {
 			return 0, err
 		}
+		defer func() {
+			if !uploadCompleted {
+				if abortErr := mpWriter.Abort(); abortErr != nil {
+					log.CtxLogger(ctx).Warnw("Failed to abort incomplete multipart upload", "bucket", rw.BucketName, "object", rw.ObjectName, "err", abortErr)
+				}
+			}
+		}()
+		writer = mpWriter
 	} else {
 		if rw.EncryptionKey != "" {
 			decodedKey, err := base64.StdEncoding.DecodeString(rw.EncryptionKey)
@@ -337,6 +352,7 @@ func (rw *ReadWriter) Upload(ctx context.Context) (int64, error) {
 	if err := writer.Close(); err != nil {
 		return 0, err
 	}
+	uploadCompleted = true
 	rw.totalTransferTime += time.Since(closeStart)
 
 	// Verify object is in the bucket and bytesWritten matches the object's size in the bucket.
