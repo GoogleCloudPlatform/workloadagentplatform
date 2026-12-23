@@ -23,6 +23,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -599,6 +600,124 @@ func TestListObjects(t *testing.T) {
 				t.Errorf("ListObjects(%s) had unexpected diff (-want +got):\n%s", test.name, diff)
 			}
 		})
+	}
+}
+
+type failAfterNBytesReader struct {
+	data      []byte
+	offset    int
+	returnErr error
+}
+
+func (r *failAfterNBytesReader) Read(p []byte) (int, error) {
+	if r.offset >= len(r.data) {
+		return 0, r.returnErr
+	}
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func TestUploadXMLMultipartAbortsOnReadError(t *testing.T) {
+	readErr := errors.New("simulated reader failure")
+	tests := []struct {
+		name     string
+		compress bool
+	}{
+		{name: "uncompressed_read_error", compress: false},
+		{name: "compressed_read_error", compress: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &fakeMultipartServer{}
+			rw := &ReadWriter{
+				BucketHandle:        defaultBucketHandle,
+				BucketName:          defaultBucketName,
+				ObjectName:          defaultObjectName,
+				ChunkSizeMb:         1,
+				Copier:              io.Copy,
+				Reader:              &failAfterNBytesReader{data: bytes.Repeat([]byte("A"), 2*1024*1024), returnErr: readErr},
+				Compress:            tc.compress,
+				XMLMultipartUpload:  true,
+				XMLMultipartWorkers: 2,
+				MaxRetries:          1,
+				RetryBackoffInitial: time.Millisecond,
+				RetryBackoffMax:     time.Millisecond,
+			}
+			rw.newMultipartWriter = func(ctx context.Context) (*MultipartWriter, error) {
+				return rw.NewMultipartWriter(ctx, srv.clientFactory(), defaultTokenGetter, nil)
+			}
+
+			_, err := rw.Upload(t.Context())
+			if !errors.Is(err, readErr) {
+				t.Errorf("Upload(compress=%v) error = %v, want %v", tc.compress, err, readErr)
+			}
+			if got := srv.initCount.Load(); got != 1 {
+				t.Errorf("Upload(compress=%v) init count = %d, want 1", tc.compress, got)
+			}
+			if got := srv.completeCount.Load(); got != 0 {
+				t.Errorf("Upload(compress=%v) complete count = %d, want 0", tc.compress, got)
+			}
+			if got := srv.deleteCount.Load(); got != 1 {
+				t.Errorf("Upload(compress=%v) abort count = %d, want 1", tc.compress, got)
+			}
+		})
+	}
+}
+
+func TestUploadXMLMultipartDefaultCredentialsRejectsUnsupportedType(t *testing.T) {
+	saPath := filepath.Join(t.TempDir(), "unsupported.json")
+	if err := os.WriteFile(saPath, []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", saPath, err)
+	}
+	rw := &ReadWriter{
+		BucketHandle:               defaultBucketHandle,
+		BucketName:                 defaultBucketName,
+		ObjectName:                 defaultObjectName,
+		ChunkSizeMb:                1,
+		Copier:                     io.Copy,
+		Reader:                     defaultBuffer(),
+		XMLMultipartUpload:         true,
+		XMLMultipartWorkers:        1,
+		XMLMultipartServiceAccount: saPath,
+	}
+	_, err := rw.Upload(t.Context())
+	if !errors.Is(err, errUnsupportedCredentialType) {
+		t.Errorf("Upload() with unsupported credential type error = %v, want %v", err, errUnsupportedCredentialType)
+	}
+}
+
+func TestUploadXMLMultipartSuccessDoesNotAbort(t *testing.T) {
+	srv := &fakeMultipartServer{}
+	rw := &ReadWriter{
+		BucketHandle:        defaultBucketHandle,
+		BucketName:          defaultBucketName,
+		ObjectName:          defaultObjectName,
+		ChunkSizeMb:         1,
+		Copier:              io.Copy,
+		Reader:              defaultBuffer(),
+		XMLMultipartUpload:  true,
+		XMLMultipartWorkers: 1,
+		MaxRetries:          1,
+		RetryBackoffInitial: time.Millisecond,
+		RetryBackoffMax:     time.Millisecond,
+	}
+	rw.newMultipartWriter = func(ctx context.Context) (*MultipartWriter, error) {
+		return rw.NewMultipartWriter(ctx, srv.clientFactory(), defaultTokenGetter, nil)
+	}
+
+	if _, err := rw.Upload(t.Context()); err != nil {
+		t.Fatalf("Upload() unexpected error: %v", err)
+	}
+	if got := srv.initCount.Load(); got != 1 {
+		t.Errorf("Upload() init count = %d, want 1", got)
+	}
+	if got := srv.completeCount.Load(); got != 1 {
+		t.Errorf("Upload() complete count = %d, want 1", got)
+	}
+	if got := srv.deleteCount.Load(); got != 0 {
+		t.Errorf("Upload() abort count on success = %d, want 0", got)
 	}
 }
 
